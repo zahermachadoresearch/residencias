@@ -373,4 +373,885 @@
         </div>
 
         <div class="pt-3 flex items-center justify-end gap-2 border-t border-slate-100">
-          <button type="button" id="btnCancelModal" class="px-4 py-2 ro
+          <button type="button" id="btnCancelModal" class="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition cursor-pointer">Cancelar</button>
+          <button type="submit" class="px-5 py-2 rounded-xl text-sm font-semibold bg-sky-600 text-white hover:bg-sky-700 shadow-sm transition cursor-pointer">Guardar tanque</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Notificación Toast -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 transform translate-y-20 opacity-0 transition-all duration-300 pointer-events-none">
+    <div id="toastInner" class="px-4 py-3 rounded-xl shadow-lg text-sm font-medium bg-slate-900 text-white flex items-center gap-2"></div>
+  </div>
+
+  <!-- Modal de confirmación personalizado -->
+  <div id="confirmModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+    <div class="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-sm p-6 space-y-4">
+      <h3 id="confirmTitle" class="text-base font-bold text-slate-900">Confirmar acción</h3>
+      <p id="confirmMessage" class="text-sm text-slate-600"></p>
+      <div class="flex items-center justify-end gap-2 pt-2">
+        <button id="btnConfirmCancel" class="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 transition cursor-pointer">Cancelar</button>
+        <button id="btnConfirmOk" class="px-4 py-2 rounded-xl text-sm font-semibold bg-red-600 text-white hover:bg-red-700 transition cursor-pointer">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY_TANKS = 'residencia_tanques_v1';
+    const STORAGE_KEY_HISTORY = 'residencia_tanques_historial_v1';
+
+    const DEFAULT_TANKS = [
+      { id: 't-azul-1', name: 'Tanque Azul Principal', shape: 'cylinder', color: '#1d4ed8', capacity: 1000, height: 1.50, level: 85, valveOpen: false, fillStatus: 'idle' },
+      { id: 't-negro-1', name: 'Tanque Negro 1', shape: 'cylinder', color: '#1f2937', capacity: 800, height: 1.20, level: 75, valveOpen: false, fillStatus: 'idle' },
+      { id: 't-negro-2', name: 'Tanque Negro 2', shape: 'cylinder', color: '#1f2937', capacity: 800, height: 1.20, level: 50, valveOpen: false, fillStatus: 'idle' },
+      { id: 't-negro-3', name: 'Tanque Negro 3', shape: 'cylinder', color: '#1f2937', capacity: 800, height: 1.20, level: 25, valveOpen: false, fillStatus: 'idle' }
+    ];
+
+    let tanks = [];
+    let historyRecords = [];
+    let historyChartInstance = null;
+    let confirmCallback = null;
+
+    const formatNumber = (num, decimals = 0) =>
+      new Intl.NumberFormat('es-ES', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }).format(num);
+
+    const formatDateShort = (isoStr) => {
+      const d = new Date(isoStr);
+      return d.toLocaleDateString('es-ES', { day: '2-digit', month: 'short' }) + ' ' +
+             d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    };
+
+    const escapeHtml = (str) => String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+    const getShapeLabel = (shape) => {
+      switch (shape) {
+        case 'rectangular': return 'Rectangular';
+        case 'conical': return 'Cónico / Elevado';
+        default: return 'Cilíndrico';
+      }
+    };
+
+    const getStatusColor = (percent) => {
+      if (percent <= 25) {
+        return { water: '#ef4444', waterLight: '#fca5a5', badge: 'bg-red-50 text-red-700 border-red-200', bar: 'bg-red-500', label: 'Crítico' };
+      }
+      if (percent <= 50) {
+        return { water: '#f59e0b', waterLight: '#fcd34d', badge: 'bg-amber-50 text-amber-700 border-amber-200', bar: 'bg-amber-500', label: 'Medio' };
+      }
+      return { water: '#0ea5e9', waterLight: '#7dd3fc', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200', bar: 'bg-sky-500', label: 'Óptimo' };
+    };
+
+    const getFillStatusMeta = (status) => {
+      if (status === 'filling') {
+        return {
+          label: 'Llenándose',
+          reportText: 'Llenándose',
+          btnClass: 'bg-sky-100 text-sky-800 border-sky-300 filling-pulse'
+        };
+      }
+      if (status === 'full') {
+        return {
+          label: 'Lleno',
+          reportText: 'Lleno',
+          btnClass: 'bg-emerald-100 text-emerald-800 border-emerald-300'
+        };
+      }
+      return {
+        label: 'En espera',
+        reportText: 'En espera',
+        btnClass: 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+      };
+    };
+
+    const getTankVolume = (tank) => Math.round((tank.capacity * tank.level) / 100);
+    const getTankWaterHeight = (tank) => (tank.height * tank.level) / 100;
+
+    function showToast(message, isError = false) {
+      const toast = document.getElementById('toast');
+      const inner = document.getElementById('toastInner');
+      inner.textContent = message;
+      inner.className = `px-4 py-3 rounded-xl shadow-lg text-sm font-medium flex items-center gap-2 ${isError ? 'bg-red-600 text-white' : 'bg-slate-900 text-white'}`;
+      toast.classList.remove('translate-y-20', 'opacity-0');
+      setTimeout(() => {
+        toast.classList.add('translate-y-20', 'opacity-0');
+      }, 2600);
+    }
+
+    function openConfirm(title, message, onConfirm) {
+      document.getElementById('confirmTitle').textContent = title;
+      document.getElementById('confirmMessage').textContent = message;
+      confirmCallback = onConfirm;
+      document.getElementById('confirmModal').classList.remove('hidden');
+    }
+
+    function generateSeedHistory(currentTanks) {
+      const now = Date.now();
+      const dayMs = 24 * 60 * 60 * 1000;
+      const points = [
+        { offset: 4 * dayMs, levels: [100, 100, 100, 100] },
+        { offset: 3 * dayMs, levels: [95, 90, 85, 75] },
+        { offset: 2 * dayMs, levels: [85, 80, 65, 50] },
+        { offset: 1 * dayMs, levels: [80, 75, 55, 35] },
+        { offset: 0, levels: currentTanks.map(t => t.level) }
+      ];
+
+      return points.map(p => {
+        const byTank = {};
+        let total = 0;
+        currentTanks.forEach((t, idx) => {
+          const lvl = p.levels[idx] !== undefined ? p.levels[idx] : t.level;
+          const vol = Math.round((t.capacity * lvl) / 100);
+          byTank[t.id] = vol;
+          total += vol;
+        });
+        return {
+          timestamp: new Date(now - p.offset).toISOString(),
+          total,
+          byTank
+        };
+      });
+    }
+
+    function loadData() {
+      try {
+        const savedTanks = localStorage.getItem(STORAGE_KEY_TANKS);
+        tanks = savedTanks ? JSON.parse(savedTanks) : structuredClone(DEFAULT_TANKS);
+        // Asegurar que tanques guardados anteriormente tengan las nuevas propiedades
+        tanks = tanks.map(t => ({
+          ...t,
+          valveOpen: typeof t.valveOpen === 'boolean' ? t.valveOpen : false,
+          fillStatus: t.fillStatus || (t.level >= 100 ? 'full' : 'idle')
+        }));
+        const savedHistory = localStorage.getItem(STORAGE_KEY_HISTORY);
+        historyRecords = savedHistory ? JSON.parse(savedHistory) : generateSeedHistory(tanks);
+        saveData();
+      } catch (err) {
+        console.error('Error al cargar datos:', err);
+        tanks = structuredClone(DEFAULT_TANKS);
+        historyRecords = generateSeedHistory(tanks);
+      }
+    }
+
+    function saveData() {
+      try {
+        localStorage.setItem(STORAGE_KEY_TANKS, JSON.stringify(tanks));
+        localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(historyRecords));
+      } catch (err) {
+        console.error('Error al guardar en localStorage:', err);
+      }
+    }
+
+    function recordHistorySnapshot(showNotification = false) {
+      const byTank = {};
+      let total = 0;
+      tanks.forEach(t => {
+        const vol = getTankVolume(t);
+        byTank[t.id] = vol;
+        total += vol;
+      });
+
+      historyRecords.push({
+        timestamp: new Date().toISOString(),
+        total,
+        byTank
+      });
+
+      if (historyRecords.length > 60) {
+        historyRecords = historyRecords.slice(-60);
+      }
+
+      saveData();
+      renderHistoryChart();
+      renderHistoryTable();
+      renderSummary();
+      if (showNotification) showToast('Lectura registrada en el historial');
+    }
+
+    // =========================================================================
+    // NUEVAS ACCIONES: ESTADO DE LLAVE Y ESTADO DE LLENADO
+    // =========================================================================
+    function toggleValve(id) {
+      const tank = tanks.find(t => t.id === id);
+      if (!tank) return;
+      tank.valveOpen = !tank.valveOpen;
+      saveData();
+      renderTanks();
+      showToast(`${tank.name}: Llave ${tank.valveOpen ? 'abierta' : 'cerrada'}`);
+    }
+
+    function cycleFillStatus(id) {
+      const tank = tanks.find(t => t.id === id);
+      if (!tank) return;
+      const order = ['idle', 'filling', 'full'];
+      const currentIdx = order.indexOf(tank.fillStatus || 'idle');
+      const nextStatus = order[(currentIdx + 1) % order.length];
+      tank.fillStatus = nextStatus;
+
+      if (nextStatus === 'full' && tank.level < 100) {
+        tank.level = 100;
+        recordHistorySnapshot(false);
+      }
+
+      saveData();
+      renderAll();
+      const meta = getFillStatusMeta(nextStatus);
+      showToast(`${tank.name}: ${meta.label}`);
+    }
+
+    // =========================================================================
+    // REPORTE EN TEXTO (BULLET LIST) PARA WHATSAPP
+    // =========================================================================
+    async function copyWhatsAppReport() {
+      if (tanks.length === 0) {
+        showToast('No hay tanques para reportar', true);
+        return;
+      }
+
+      const now = new Date();
+      const dateStr = now.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric' });
+      const timeStr = now.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+
+      const totalCapacity = tanks.reduce((acc, t) => acc + t.capacity, 0);
+      const totalVolume = tanks.reduce((acc, t) => acc + getTankVolume(t), 0);
+      const globalPct = totalCapacity > 0 ? Math.round((totalVolume / totalCapacity) * 100) : 0;
+
+      const lines = tanks.map(t => {
+        const vol = getTankVolume(t);
+        const status = getStatusColor(t.level).label;
+        const valveText = t.valveOpen ? 'Abierta' : 'Cerrada';
+        const fillText = getFillStatusMeta(t.fillStatus).reportText;
+        return `• *${t.name}:* ${formatNumber(vol)} L / ${formatNumber(t.capacity)} L (${Math.round(t.level)}% - ${status}) | Llave: ${valveText} | Llenado: ${fillText}`;
+      });
+
+      const report = [
+        `*Reporte de Tanques de Agua*`,
+        `Fecha: ${dateStr} | Hora: ${timeStr}`,
+        ``,
+        ...lines,
+        ``,
+        `*Total disponible:* ${formatNumber(totalVolume)} L / ${formatNumber(totalCapacity)} L (${globalPct}%)`
+      ].join('\n');
+
+      try {
+        await navigator.clipboard.writeText(report);
+        showToast('Reporte copiado para WhatsApp');
+      } catch {
+        const temp = document.createElement('textarea');
+        temp.value = report;
+        document.body.appendChild(temp);
+        temp.select();
+        document.execCommand('copy');
+        document.body.removeChild(temp);
+        showToast('Reporte copiado para WhatsApp');
+      }
+    }
+
+    function updateTankName(id, newName) {
+      const tank = tanks.find(t => t.id === id);
+      if (!tank) return;
+      const trimmed = newName.trim();
+      if (!trimmed) {
+        renderTanks();
+        return;
+      }
+      if (tank.name !== trimmed) {
+        tank.name = trimmed;
+        saveData();
+        renderSummary();
+        renderHistoryChart();
+        showToast(`Nombre actualizado a "${trimmed}"`);
+      }
+    }
+
+    function buildTankSVG(tank, maxHeightRef) {
+      const status = getStatusColor(tank.level);
+      const clipId = `clip-${tank.id}`;
+      const ratio = Math.max(0.55, Math.min(1, tank.height / maxHeightRef));
+      const bodyH = Math.round(146 * ratio);
+      const bodyY = 172 - bodyH;
+      const waterH = (bodyH * tank.level) / 100;
+      const waterY = bodyY + (bodyH - waterH);
+
+      let shapeClipPath = '';
+      let shellBack = '';
+      let shellOutline = '';
+
+      if (tank.shape === 'rectangular') {
+        shapeClipPath = `<rect x="44" y="${bodyY}" width="112" height="${bodyH}" rx="8" />`;
+        shellBack = `<rect x="44" y="${bodyY}" width="112" height="${bodyH}" rx="8" fill="#f1f5f9" />`;
+        shellOutline = `
+          <rect x="44" y="${bodyY}" width="112" height="${bodyH}" rx="8" fill="none" stroke="${tank.color}" stroke-width="5" />
+          <rect x="78" y="${bodyY - 8}" width="44" height="9" rx="3" fill="${tank.color}" />
+        `;
+      } else if (tank.shape === 'conical') {
+        const pathD = `M 38 ${bodyY} L 162 ${bodyY} L 138 ${bodyY + bodyH - 18} L 100 ${bodyY + bodyH} L 62 ${bodyY + bodyH - 18} Z`;
+        shapeClipPath = `<path d="${pathD}" />`;
+        shellBack = `<path d="${pathD}" fill="#f1f5f9" />`;
+        shellOutline = `
+          <path d="${pathD}" fill="none" stroke="${tank.color}" stroke-width="5" stroke-linejoin="round" />
+          <line x1="68" y1="${bodyY + bodyH - 10}" x2="54" y2="188" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>
+          <line x1="132" y1="${bodyY + bodyH - 10}" x2="146" y2="188" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>
+          <rect x="78" y="${bodyY - 7}" width="44" height="8" rx="3" fill="${tank.color}" />
+        `;
+      } else {
+        shapeClipPath = `<rect x="48" y="${bodyY}" width="104" height="${bodyH}" rx="18" />`;
+        shellBack = `<rect x="48" y="${bodyY}" width="104" height="${bodyH}" rx="18" fill="#f1f5f9" />`;
+        shellOutline = `
+          <rect x="48" y="${bodyY}" width="104" height="${bodyH}" rx="18" fill="none" stroke="${tank.color}" stroke-width="5" />
+          <ellipse cx="100" cy="${bodyY + 8}" rx="50" ry="7" fill="none" stroke="${tank.color}" stroke-width="2" opacity="0.5"/>
+          <line x1="48" y1="${bodyY + bodyH * 0.35}" x2="152" y2="${bodyY + bodyH * 0.35}" stroke="${tank.color}" stroke-width="1.5" opacity="0.25"/>
+          <line x1="48" y1="${bodyY + bodyH * 0.68}" x2="152" y2="${bodyY + bodyH * 0.68}" stroke="${tank.color}" stroke-width="1.5" opacity="0.25"/>
+          <rect x="82" y="${bodyY - 9}" width="36" height="10" rx="3" fill="${tank.color}" />
+        `;
+      }
+
+      const marks = [100, 75, 50, 25, 0].map(pct => {
+        const yPos = bodyY + bodyH - (bodyH * pct) / 100;
+        return `
+          <line x1="16" y1="${yPos}" x2="40" y2="${yPos}" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="2,2" />
+          <text x="14" y="${yPos + 3.5}" text-anchor="end" font-size="9" font-weight="600" fill="#64748b">${pct}%</text>
+        `;
+      }).join('');
+
+      const wavePath = `M 0 6 Q 28 0 56 6 T 112 6 T 168 6 T 224 6 T 280 6 L 280 18 L 0 18 Z`;
+
+      return `
+        <svg viewBox="0 0 200 192" class="w-full h-48 select-none" aria-label="Nivel de ${escapeHtml(tank.name)}: ${tank.level}%">
+          <defs>
+            <clipPath id="${clipId}">
+              ${shapeClipPath}
+            </clipPath>
+            <linearGradient id="grad-${tank.id}" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="${status.waterLight}" />
+              <stop offset="100%" stop-color="${status.water}" />
+            </linearGradient>
+          </defs>
+
+          ${marks}
+          ${shellBack}
+
+          <g clip-path="url(#${clipId})">
+            <rect class="water-level-transition" x="20" y="${waterY}" width="160" height="${waterH + 12}" fill="url(#grad-${tank.id})" />
+            ${tank.level > 0 && tank.level < 100 ? `
+              <g transform="translate(28, ${waterY - 5})">
+                <path class="water-wave-anim" d="${wavePath}" fill="${status.waterLight}" opacity="0.85" />
+              </g>
+            ` : ''}
+          </g>
+
+          ${shellOutline}
+
+          <rect x="70" y="${bodyY + bodyH / 2 - 14}" width="60" height="28" rx="14" fill="rgba(15,23,42,0.68)" />
+          <text x="100" y="${bodyY + bodyH / 2 + 5}" text-anchor="middle" font-size="13" font-weight="800" fill="#ffffff">${Math.round(tank.level)}%</text>
+        </svg>
+      `;
+    }
+
+    function renderSummary() {
+      const totalCapacity = tanks.reduce((acc, t) => acc + t.capacity, 0);
+      const totalVolume = tanks.reduce((acc, t) => acc + getTankVolume(t), 0);
+      const globalPct = totalCapacity > 0 ? (totalVolume / totalCapacity) * 100 : 0;
+      const status = getStatusColor(globalPct);
+      const criticalTanks = tanks.filter(t => t.level <= 25);
+
+      document.getElementById('summaryVolume').textContent = `${formatNumber(totalVolume)} L`;
+      document.getElementById('summaryCapacity').textContent = `/ ${formatNumber(totalCapacity)} L`;
+      document.getElementById('summaryPercent').textContent = `${formatNumber(globalPct, 1)}%`;
+      document.getElementById('summaryMissing').textContent = `Faltan ${formatNumber(Math.max(0, totalCapacity - totalVolume))} L para el llenado total`;
+      document.getElementById('summaryCount').textContent = tanks.length;
+
+      const bar = document.getElementById('summaryProgressBar');
+      bar.style.width = `${Math.min(100, globalPct)}%`;
+      bar.className = `h-full rounded-full transition-all duration-500 ${status.bar}`;
+
+      const badge = document.getElementById('summaryStatusBadge');
+      badge.textContent = tanks.length === 0 ? 'Sin tanques' : status.label;
+      badge.className = `px-2.5 py-1 rounded-full text-xs font-semibold border ${tanks.length === 0 ? 'bg-slate-100 text-slate-600 border-slate-200' : status.badge}`;
+
+      const critEl = document.getElementById('summaryCriticalCount');
+      if (tanks.length === 0) {
+        critEl.textContent = 'Agrega al menos un tanque';
+        critEl.className = 'mt-2 text-xs text-slate-500';
+      } else if (criticalTanks.length > 0) {
+        critEl.textContent = `${criticalTanks.length} tanque(s) en nivel crítico (≤25%)`;
+        critEl.className = 'mt-2 text-xs font-semibold text-red-600';
+      } else {
+        critEl.textContent = 'Todos los tanques en nivel seguro';
+        critEl.className = 'mt-2 text-xs text-slate-500';
+      }
+
+      const alertBanner = document.getElementById('alertBanner');
+      const alertText = document.getElementById('alertBannerText');
+      if (tanks.length > 0 && (globalPct <= 25 || criticalTanks.length > 0)) {
+        const names = criticalTanks.map(t => t.name).join(', ');
+        alertText.textContent = globalPct <= 25
+          ? `La reserva global bajó al ${formatNumber(globalPct, 1)}%. Tanques afectados: ${names || 'Todos'}.`
+          : `Los siguientes tanques están al 25% o menos: ${names}.`;
+        alertBanner.classList.remove('hidden');
+      } else {
+        alertBanner.classList.add('hidden');
+      }
+
+      const deltaEl = document.getElementById('summaryDelta');
+      const lastTimeEl = document.getElementById('summaryLastTime');
+      if (historyRecords.length >= 2) {
+        const last = historyRecords[historyRecords.length - 1];
+        const prev = historyRecords[historyRecords.length - 2];
+        const diff = last.total - prev.total;
+        deltaEl.textContent = `${diff > 0 ? '+' : ''}${formatNumber(diff)} L`;
+        deltaEl.className = `text-2xl sm:text-3xl font-extrabold ${diff > 0 ? 'text-emerald-600' : diff < 0 ? 'text-red-600' : 'text-slate-900'}`;
+        lastTimeEl.textContent = `Registrado: ${formatDateShort(last.timestamp)}`;
+      } else if (historyRecords.length === 1) {
+        deltaEl.textContent = '0 L';
+        deltaEl.className = 'text-2xl sm:text-3xl font-extrabold text-slate-900';
+        lastTimeEl.textContent = `Registrado: ${formatDateShort(historyRecords[0].timestamp)}`;
+      } else {
+        deltaEl.textContent = '0 L';
+        deltaEl.className = 'text-2xl sm:text-3xl font-extrabold text-slate-900';
+        lastTimeEl.textContent = 'Sin lecturas registradas';
+      }
+    }
+
+    function renderTanks() {
+      const grid = document.getElementById('tanksGrid');
+
+      if (tanks.length === 0) {
+        grid.innerHTML = `
+          <div class="col-span-full bg-white rounded-2xl border-2 border-dashed border-slate-200 p-10 text-center space-y-3">
+            <div class="w-12 h-12 mx-auto rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center">
+              <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" />
+              </svg>
+            </div>
+            <p class="text-sm font-semibold text-slate-700">No hay tanques registrados</p>
+            <p class="text-xs text-slate-500">Añade un tanque nuevo para comenzar a monitorear el agua.</p>
+            <button onclick="openAddModal()" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-sky-600 text-white hover:bg-sky-700 shadow-sm transition cursor-pointer">
+              + Añadir primer tanque
+            </button>
+          </div>
+        `;
+        return;
+      }
+
+      const maxHeightRef = Math.max(...tanks.map(t => t.height), 1.5);
+
+      grid.innerHTML = tanks.map(tank => {
+        const vol = getTankVolume(tank);
+        const wHeight = getTankWaterHeight(tank);
+        const status = getStatusColor(tank.level);
+        const fillMeta = getFillStatusMeta(tank.fillStatus);
+        const valveClasses = tank.valveOpen
+          ? 'bg-sky-600 text-white border-sky-600 hover:bg-sky-700'
+          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100';
+
+        return `
+          <article class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col hover:shadow-md transition-shadow">
+            <div class="px-4 pt-4 pb-2 flex items-start justify-between gap-2">
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span class="w-3 h-3 rounded-full shrink-0 border border-slate-300" style="background:${tank.color}"></span>
+                  <input
+                    type="text"
+                    value="${escapeHtml(tank.name)}"
+                    title="Clic para cambiar el nombre del tanque"
+                    class="inline-name-input text-sm font-bold text-slate-900"
+                    onchange="updateTankName('${tank.id}', this.value)"
+                    onkeydown="if(event.key==='Enter'){this.blur();}"
+                  />
+                </div>
+                <p class="text-[11px] text-slate-500 mt-0.5">${getShapeLabel(tank.shape)} • ${formatNumber(tank.capacity)} L • ${formatNumber(tank.height, 2)} m</p>
+              </div>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${status.badge}">${status.label}</span>
+            </div>
+
+            <div class="px-3">
+              ${buildTankSVG(tank, maxHeightRef)}
+            </div>
+
+            <div class="px-4 py-2.5 bg-slate-50 border-y border-slate-100 grid grid-cols-2 gap-2 text-center">
+              <div>
+                <span class="block text-[10px] uppercase font-semibold text-slate-400">Volumen actual</span>
+                <span class="text-sm font-extrabold text-slate-900">${formatNumber(vol)} L</span>
+                <span class="text-[10px] text-slate-500 block">de ${formatNumber(tank.capacity)} L</span>
+              </div>
+              <div class="border-l border-slate-200">
+                <span class="block text-[10px] uppercase font-semibold text-slate-400">Columna de agua</span>
+                <span class="text-sm font-extrabold text-slate-900">${formatNumber(wHeight, 2)} m</span>
+                <span class="text-[10px] text-slate-500 block">${Math.round(wHeight * 100)} cm</span>
+              </div>
+            </div>
+
+            <div class="p-4 space-y-3 mt-auto">
+              <!-- Botones de estado de la llave y estado de llenado -->
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  onclick="toggleValve('${tank.id}')"
+                  title="Cambiar estado de la llave"
+                  class="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${valveClasses}"
+                >
+                  <svg class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
+                  </svg>
+                  Llave: ${tank.valveOpen ? 'Abierta' : 'Cerrada'}
+                </button>
+
+                <button
+                  onclick="cycleFillStatus('${tank.id}')"
+                  title="Cambiar estado: En espera → Llenándose → Lleno"
+                  class="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-[11px] font-bold border transition cursor-pointer ${fillMeta.btnClass}"
+                >
+                  ${tank.fillStatus === 'full' ? `
+                    <svg class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                  ` : `
+                    <svg class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M12 3.25C12 3.25 6 10.2 6 14.5a6 6 0 0012 0c0-4.3-6-11.25-6-11.25z" />
+                    </svg>
+                  `}
+                  ${fillMeta.label}
+                </button>
+              </div>
+
+              <!-- Botones rápidos de nivel -->
+              <div class="grid grid-cols-5 gap-1">
+                ${[0, 25, 50, 75, 100].map(pct => `
+                  <button
+                    onclick="setTankLevel('${tank.id}', ${pct})"
+                    class="py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                      Math.round(tank.level) === pct
+                        ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-sky-50 hover:text-sky-700 hover:border-sky-200'
+                    }"
+                  >${pct}%</button>
+                `).join('')}
+              </div>
+
+              <!-- Slider de ajuste fino -->
+              <div class="space-y-1">
+                <div class="flex justify-between text-[11px] font-medium text-slate-500">
+                  <span>Ajuste fino</span>
+                  <span class="text-slate-800 font-bold">${Math.round(tank.level)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value="${tank.level}"
+                  class="tank-slider w-full"
+                  oninput="previewTankLevel('${tank.id}', this.value)"
+                  onchange="setTankLevel('${tank.id}', this.value)"
+                />
+              </div>
+
+              <!-- Acciones de edición y eliminación -->
+              <div class="pt-2 border-t border-slate-100 flex items-center justify-end gap-1.5">
+                <button onclick="openEditModal('${tank.id}')" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 transition cursor-pointer">
+                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                  </svg>
+                  Editar
+                </button>
+                <button onclick="confirmDeleteTank('${tank.id}')" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-red-600 hover:bg-red-50 transition cursor-pointer">
+                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                  Eliminar
+                </button>
+              </div>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    function previewTankLevel(id, value) {
+      const tank = tanks.find(t => t.id === id);
+      if (!tank) return;
+      tank.level = Number(value);
+      renderSummary();
+      renderTanks();
+    }
+
+    function setTankLevel(id, value) {
+      const tank = tanks.find(t => t.id === id);
+      if (!tank) return;
+      tank.level = Math.max(0, Math.min(100, Number(value)));
+      if (tank.level === 100) {
+        tank.fillStatus = 'full';
+      } else if (tank.fillStatus === 'full') {
+        tank.fillStatus = 'idle';
+      }
+      saveData();
+      renderAll();
+      recordHistorySnapshot(false);
+    }
+
+    function renderHistoryChart() {
+      const ctx = document.getElementById('historyChart').getContext('2d');
+      const filter = document.getElementById('chartFilterSelect').value;
+      const labels = historyRecords.map(r => formatDateShort(r.timestamp));
+
+      let datasets = [];
+      if (filter === 'total') {
+        datasets = [{
+          label: 'Reserva Total (L)',
+          data: historyRecords.map(r => r.total),
+          borderColor: '#0284c7',
+          backgroundColor: 'rgba(14, 165, 233, 0.14)',
+          borderWidth: 3,
+          fill: true,
+          tension: 0.32,
+          pointRadius: 4,
+          pointBackgroundColor: '#ffffff',
+          pointBorderColor: '#0284c7',
+          pointBorderWidth: 2
+        }];
+      } else {
+        datasets = tanks.map(t => ({
+          label: t.name,
+          data: historyRecords.map(r => r.byTank && r.byTank[t.id] !== undefined ? r.byTank[t.id] : null),
+          borderColor: t.color,
+          backgroundColor: t.color + '20',
+          borderWidth: 2.5,
+          fill: false,
+          tension: 0.3,
+          pointRadius: 3
+        }));
+      }
+
+      if (historyChartInstance) {
+        historyChartInstance.destroy();
+      }
+
+      historyChartInstance = new Chart(ctx, {
+        type: 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            legend: {
+              display: true,
+              position: 'top',
+              labels: { usePointStyle: true, boxWidth: 8, font: { family: 'Inter', size: 11 } }
+            },
+            tooltip: {
+              backgroundColor: 'rgba(15, 23, 42, 0.92)',
+              padding: 10,
+              callbacks: {
+                label: (ctx) => `${ctx.dataset.label}: ${formatNumber(ctx.parsed.y)} L`
+              }
+            }
+          },
+          scales: {
+            x: {
+              grid: { display: false },
+              ticks: { font: { size: 10 }, maxRotation: 25, color: '#64748b' }
+            },
+            y: {
+              beginAtZero: true,
+              grid: { color: '#e2e8f0' },
+              ticks: {
+                font: { size: 11 },
+                color: '#64748b',
+                callback: (val) => `${formatNumber(val)} L`
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function renderHistoryTable() {
+      const tbody = document.getElementById('historyTableBody');
+      const countBadge = document.getElementById('historyCountBadge');
+      countBadge.textContent = historyRecords.length;
+
+      if (historyRecords.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="3" class="py-6 text-center text-slate-400">Sin lecturas registradas</td></tr>`;
+        return;
+      }
+
+      const reversed = [...historyRecords].reverse();
+      tbody.innerHTML = reversed.map((rec, idx) => {
+        const prev = reversed[idx + 1];
+        const diff = prev ? rec.total - prev.total : 0;
+        const diffClass = diff > 0 ? 'text-emerald-600 font-semibold' : diff < 0 ? 'text-red-600 font-semibold' : 'text-slate-400';
+        const diffText = prev ? `${diff > 0 ? '+' : ''}${formatNumber(diff)} L` : '—';
+
+        return `
+          <tr class="hover:bg-slate-50">
+            <td class="py-2.5 text-slate-600 whitespace-nowrap">${formatDateShort(rec.timestamp)}</td>
+            <td class="py-2.5 text-right font-bold text-slate-900 whitespace-nowrap">${formatNumber(rec.total)} L</td>
+            <td class="py-2.5 text-right whitespace-nowrap ${diffClass}">${diffText}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function openAddModal() {
+      document.getElementById('modalTitle').textContent = 'Añadir Nuevo Tanque';
+      document.getElementById('editTankId').value = '';
+      document.getElementById('tankName').value = '';
+      document.getElementById('tankCapacity').value = 1000;
+      document.getElementById('tankHeight').value = 1.50;
+      document.getElementById('tankShape').value = 'cylinder';
+      document.getElementById('tankInitialLevel').value = 100;
+      document.getElementById('tankColor').value = '#1d4ed8';
+      document.getElementById('tankModal').classList.remove('hidden');
+    }
+
+    function openEditModal(id) {
+      const tank = tanks.find(t => t.id === id);
+      if (!tank) return;
+      document.getElementById('modalTitle').textContent = 'Editar Tanque';
+      document.getElementById('editTankId').value = tank.id;
+      document.getElementById('tankName').value = tank.name;
+      document.getElementById('tankCapacity').value = tank.capacity;
+      document.getElementById('tankHeight').value = tank.height;
+      document.getElementById('tankShape').value = tank.shape;
+      document.getElementById('tankInitialLevel').value = tank.level;
+      document.getElementById('tankColor').value = tank.color;
+      document.getElementById('tankModal').classList.remove('hidden');
+    }
+
+    function closeModal() {
+      document.getElementById('tankModal').classList.add('hidden');
+    }
+
+    function confirmDeleteTank(id) {
+      const tank = tanks.find(t => t.id === id);
+      if (!tank) return;
+      openConfirm(
+        'Eliminar tanque',
+        `¿Estás seguro de que deseas eliminar "${tank.name}" (${formatNumber(tank.capacity)} L)?`,
+        () => {
+          tanks = tanks.filter(t => t.id !== id);
+          saveData();
+          renderAll();
+          recordHistorySnapshot(false);
+          showToast('Tanque eliminado');
+        }
+      );
+    }
+
+    function confirmDeleteAllTanks() {
+      if (tanks.length === 0) {
+        showToast('No hay tanques para borrar', true);
+        return;
+      }
+      openConfirm(
+        'Borrar todos los tanques',
+        `Se eliminarán los ${tanks.length} tanques registrados y se reiniciará el historial. ¿Deseas continuar?`,
+        () => {
+          tanks = [];
+          historyRecords = [];
+          saveData();
+          renderAll();
+          showToast('Todos los tanques fueron eliminados');
+        }
+      );
+    }
+
+    function renderAll() {
+      renderSummary();
+      renderTanks();
+      renderHistoryChart();
+      renderHistoryTable();
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      loadData();
+      renderAll();
+
+      document.getElementById('btnOpenAddModal').addEventListener('click', openAddModal);
+      document.getElementById('btnRecordSnapshot').addEventListener('click', () => recordHistorySnapshot(true));
+      document.getElementById('btnCopyReport').addEventListener('click', copyWhatsAppReport);
+      document.getElementById('btnDeleteAllTanks').addEventListener('click', confirmDeleteAllTanks);
+
+      document.getElementById('btnCloseModal').addEventListener('click', closeModal);
+      document.getElementById('btnCancelModal').addEventListener('click', closeModal);
+
+      document.querySelectorAll('.color-swatch').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.getElementById('tankColor').value = btn.dataset.color;
+        });
+      });
+
+      document.getElementById('tankForm').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const editId = document.getElementById('editTankId').value;
+        const name = document.getElementById('tankName').value.trim();
+        const capacity = Number(document.getElementById('tankCapacity').value);
+        const height = Number(document.getElementById('tankHeight').value);
+        const shape = document.getElementById('tankShape').value;
+        const level = Math.max(0, Math.min(100, Number(document.getElementById('tankInitialLevel').value)));
+        const color = document.getElementById('tankColor').value;
+
+        if (editId) {
+          const tank = tanks.find(t => t.id === editId);
+          if (tank) {
+            tank.name = name;
+            tank.capacity = capacity;
+            tank.height = height;
+            tank.shape = shape;
+            tank.level = level;
+            tank.color = color;
+          }
+          showToast('Tanque actualizado');
+        } else {
+          tanks.push({
+            id: 't-' + Date.now(),
+            name,
+            capacity,
+            height,
+            shape,
+            level,
+            color,
+            valveOpen: false,
+            fillStatus: level >= 100 ? 'full' : 'idle'
+          });
+          showToast('Nuevo tanque añadido');
+        }
+
+        closeModal();
+        saveData();
+        renderAll();
+        recordHistorySnapshot(false);
+      });
+
+      document.getElementById('chartFilterSelect').addEventListener('change', renderHistoryChart);
+
+      document.getElementById('btnClearHistory').addEventListener('click', () => {
+        openConfirm(
+          'Limpiar historial',
+          'Se borrarán todas las lecturas anteriores y solo se conservará el estado actual.',
+          () => {
+            historyRecords = [];
+            recordHistorySnapshot(false);
+            showToast('Historial reiniciado');
+          }
+        );
+      });
+
+      document.getElementById('btnConfirmCancel').addEventListener('click', () => {
+        document.getElementById('confirmModal').classList.add('hidden');
+        confirmCallback = null;
+      });
+      document.getElementById('btnConfirmOk').addEventListener('click', () => {
+        document.getElementById('confirmModal').classList.add('hidden');
+        if (confirmCallback) confirmCallback();
+        confirmCallback = null;
+      });
+    });
+  </script>
+</body>
+</html>
